@@ -210,7 +210,7 @@ def query_power_diagnostics(day, from_hour, to_hour):
     max_pages = 12
     for hour in range(int(from_hour), int(to_hour)):
         start_dt = datetime.combine(day, day_time(hour, 0), tzinfo=TZ)
-        end_dt = datetime.combine(day, day_time(hour + 1, 0), tzinfo=TZ)
+        end_dt = start_dt + timedelta(hours=1)
         start_ms, end_ms = int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
         cursor = ""
         seen = set()
