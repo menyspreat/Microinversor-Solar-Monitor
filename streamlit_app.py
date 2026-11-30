@@ -1,8 +1,9 @@
 """Vista Cloud de solo lectura para Tuya. No almacena secretos ni datos privados."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+import json
 
 import pandas as pd
 import plotly.express as px
@@ -55,7 +56,14 @@ def fetch_status() -> dict:
             return None if value is None or isinstance(value, bool) else float(value) / scale
         except (TypeError, ValueError):
             return None
+    temp_code = str(st.secrets.get("TEMP_DP_CODE", "")).strip()
+    temp_scale = float(st.secrets.get("TEMP_DP_SCALE", 1))
+    # No se atribuye temperatura a una variable no identificada.
+    temperature = val(temp_code, temp_scale) if temp_code and temp_scale > 0 else None
     return {
+        "temperatura_c": temperature,
+        "temperatura_dp": temp_code if temp_code in raw else None,
+        "codigos_disponibles": sorted(raw.keys()),
         "hora": datetime.now(TZ).isoformat(),
         "potencia_w": val("cur_power", 10),
         "voltaje_v": val("cur_voltage", 10),
@@ -63,6 +71,53 @@ def fetch_status() -> dict:
         "fault": raw.get("fault"),
         "energia_bruta": raw.get("add_ele"),
     }
+
+def fetch_fault_logs(days: int) -> pd.DataFrame:
+    """Recupera reportes fault desde Tuya Cloud; requiere permiso API de logs."""
+    api = create_api(ID, SECRET, ENDPOINT)
+    end_ms = int(datetime.now(TZ).timestamp() * 1000)
+    start_ms = int((datetime.now(TZ) - timedelta(days=days)).timestamp() * 1000)
+    rows = []
+    cursor = ""
+    for _ in range(15):  # Límite explícito de páginas y uso de API
+        params = {
+            "codes": "fault", "start_time": start_ms, "end_time": end_ms,
+            "size": 100, "last_row_key": cursor,
+        }
+        response = api.get(f"/v2.0/cloud/thing/{DEVICE}/report-logs", params)
+        if isinstance(response, dict) and response.get("code") in (1010, 1011, 1012):
+            create_api.clear()
+            api = create_api(ID, SECRET, ENDPOINT)
+            response = api.get(f"/v2.0/cloud/thing/{DEVICE}/report-logs", params)
+        if not isinstance(response, dict) or not response.get("success"):
+            code = response.get("code") if isinstance(response, dict) else "?"
+            raise RuntimeError(f"Tuya rechazó el historial de fallas (código {code}). Verifica permisos para Get Status Reporting Log.")
+        result = response.get("result") or {}
+        for event in result.get("logs", []):
+            if event.get("code") != "fault":
+                continue
+            timestamp = event.get("event_time")
+            if timestamp is None:
+                continue
+            try:
+                when = datetime.fromtimestamp(int(timestamp)/1000, TZ)
+            except (ValueError, TypeError, OSError, OverflowError):
+                continue
+            value = event.get("value")
+            rows.append({
+                "Fecha y hora": when.strftime("%Y-%m-%d %H:%M:%S"),
+                "Código": str(value),
+                "Estado": "Sin falla reportada" if value in (0, "0", None, "", False) else "Falla reportada",
+            })
+        more = bool(result.get("has_more"))
+        next_cursor = result.get("last_row_key") or ""
+        if not more or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    if not rows:
+        return pd.DataFrame(columns=["Fecha y hora", "Código", "Estado"])
+    return pd.DataFrame(rows).drop_duplicates().sort_values("Fecha y hora", ascending=False).reset_index(drop=True)
+
 
 if "historial" not in st.session_state:
     st.session_state.historial = []
@@ -78,13 +133,30 @@ def mostrar():
 
     st.success("Consulta Tuya correcta")
     st.caption("Lectura recibida: " + datetime.fromisoformat(data["hora"]).strftime("%d/%m/%Y %H:%M:%S") + " (Santiago)")
-    a,b,c,d = st.columns(4)
+    a,b,c,d,e = st.columns(5)
     def fmt(v, digits=1):
         return "N/D" if v is None else f"{v:,.{digits}f}"
     a.metric("⚡ Potencia", fmt(data["potencia_w"]) + " W")
     b.metric("🔌 Voltaje", fmt(data["voltaje_v"]) + " V")
     c.metric("〰️ Corriente", fmt(data["corriente_a"], 3) + " A")
     d.metric("🛡️ Código de falla", str(data["fault"]))
+    e.metric("🌡️ Temperatura", (fmt(data["temperatura_c"]) + " °C") if data["temperatura_c"] is not None else "No disponible")
+    if data["temperatura_c"] is None:
+        st.caption("Tuya no ha confirmado una variable térmica para este inversor. Configura TEMP_DP_CODE y TEMP_DP_SCALE en Secrets solo tras verificar el DP y su unidad.")
+    with st.expander("Variables disponibles en la respuesta Tuya"):
+        st.code(", ".join(data["codigos_disponibles"]))
+    if "fault_eventos_sesion" not in st.session_state:
+        st.session_state.fault_eventos_sesion = []
+    if history := st.session_state.historial:
+        previous = history[-1].get("fault")
+        if previous != data["fault"]:
+            st.session_state.fault_eventos_sesion.append({
+                "Fecha y hora": datetime.fromisoformat(data["hora"]).strftime("%Y-%m-%d %H:%M:%S"),
+                "Código anterior": str(previous), "Código nuevo": str(data["fault"])
+            })
+    if st.session_state.fault_eventos_sesion:
+        with st.expander("Cambios de códigos de falla durante esta sesión"):
+            st.dataframe(pd.DataFrame(st.session_state.fault_eventos_sesion), hide_index=True, use_container_width=True)
 
     history = st.session_state.historial
     if not history or history[-1]["hora"] != data["hora"]:
@@ -101,3 +173,22 @@ def mostrar():
                            "lecturas_sesion.csv", mime="text/csv")
     st.caption("Los datos aquí no se guardan permanentemente. La vista no calcula ahorro ni energía diaria sin un historial persistente.")
 mostrar()
+
+st.divider()
+st.subheader("🛡️ Historial de códigos de error")
+st.caption("Consulta los reportes reales de la variable fault almacenados por Tuya. El valor 0 se conserva como evento de recuperación. La disponibilidad depende de la retención y permisos del servicio.")
+days = st.selectbox("Período a consultar", [1, 3, 7], index=1, format_func=lambda n: f"Últimos {n} día(s)")
+if st.button("Consultar historial de Tuya", type="primary"):
+    try:
+        st.session_state.fault_logs = fetch_fault_logs(days)
+        st.session_state.fault_days = days
+    except Exception as exc:
+        st.error(str(exc))
+if "fault_logs" in st.session_state:
+    logs = st.session_state.fault_logs
+    if logs.empty:
+        st.info("No se encontraron cambios de fault en el período seleccionado. No significa que el inversor nunca haya tenido fallas.")
+    else:
+        st.dataframe(logs, hide_index=True, use_container_width=True)
+        st.download_button("Descargar historial de fallas (CSV)", logs.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="historial_fallas_tuya.csv", mime="text/csv")
