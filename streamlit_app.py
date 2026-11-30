@@ -192,3 +192,111 @@ if "fault_logs" in st.session_state:
         st.dataframe(logs, hide_index=True, use_container_width=True)
         st.download_button("Descargar historial de fallas (CSV)", logs.to_csv(index=False).encode("utf-8-sig"),
                            file_name="historial_fallas_tuya.csv", mime="text/csv")
+
+
+st.divider()
+st.subheader("🔎 Diagnóstico de interrupciones")
+st.caption("Consulta eventos reales cur_power, cur_current, cur_voltage, fault y switch_1, y reconstruye secuencias de potencia cero. La duración exacta de una parada NO puede inferirse entre dos reportes.")
+
+from outage_analysis import normalize_reports, analyze_outages
+from datetime import time as day_time
+from urllib.parse import urlencode
+
+def query_power_diagnostics(day, from_hour, to_hour):
+    """Consulta bloques horarios y páginas sin mezclar respuestas ni inventar muestras."""
+    api = create_api(ID, SECRET, ENDPOINT)
+    all_logs, warnings = [], []
+    retrieved = 0
+    max_pages = 12
+    for hour in range(int(from_hour), int(to_hour)):
+        start_dt = datetime.combine(day, day_time(hour, 0), tzinfo=TZ)
+        end_dt = datetime.combine(day, day_time(hour + 1, 0), tzinfo=TZ)
+        start_ms, end_ms = int(start_dt.timestamp() * 1000), int(end_dt.timestamp() * 1000)
+        cursor = ""
+        seen = set()
+        complete = False
+        for _ in range(max_pages):
+            params = {
+                "codes": "cur_power,cur_voltage,cur_current,fault,switch_1",
+                "start_time": start_ms, "end_time": end_ms,
+                "size": 99, "last_row_key": cursor,
+            }
+            path = f"/v2.0/cloud/thing/{DEVICE}/report-logs?" + urlencode(params)
+            response = api.get(path)
+            if isinstance(response, dict) and response.get("code") in (1010, 1011, 1012):
+                create_api.clear()
+                api = create_api(ID, SECRET, ENDPOINT)
+                response = api.get(path)
+            if not isinstance(response, dict) or not response.get("success"):
+                code = response.get("code") if isinstance(response, dict) else "?"
+                raise RuntimeError(f"Consulta de logs rechazada (código {code}), hora {hour}:00")
+            result = response.get("result") or {}
+            data = result.get("logs") or []
+            all_logs.extend(data)
+            retrieved += len(data)
+            next_key = str(result.get("last_row_key") or "")
+            if not result.get("has_more"):
+                complete = True
+                break
+            if not next_key or next_key in seen:
+                warnings.append(f"{hour:02d}:00: cursor repetido o ausente; faltan registros.")
+                break
+            seen.add(next_key)
+            cursor = next_key
+        if not complete:
+            warnings.append(f"{hour:02d}:00: consulta incompleta o límite de {max_pages} páginas.")
+    # Desduplicar por código, timestamp y valor.
+    unique = {}
+    for event in all_logs:
+        if isinstance(event, dict):
+            key = (str(event.get("event_time")), str(event.get("code")), str(event.get("value")))
+            unique[key] = event
+    return list(unique.values()), warnings, retrieved
+
+today_santiago = datetime.now(TZ).date()
+diag_day = st.date_input("Día a investigar", value=today_santiago, max_value=today_santiago)
+left_hour, right_hour = st.columns(2)
+with left_hour:
+    from_hour = st.selectbox("Desde", range(0, 24), index=12, format_func=lambda h: f"{h:02d}:00")
+with right_hour:
+    to_hour = st.selectbox("Hasta (exclusivo)", range(1, 25), index=15, format_func=lambda h: f"{h:02d}:00")
+if st.button("Analizar interrupciones", type="primary", disabled=to_hour <= from_hour or (to_hour - from_hour) > 8):
+    if (today_santiago - diag_day).days > 7:
+        st.warning("Los registros antiguos pueden no estar disponibles en Tuya. Esta aplicación no almacena un historial permanente.")
+    else:
+        try:
+            with st.spinner("Consultando reportes y correlacionando variables..."):
+                events, warnings, received = query_power_diagnostics(diag_day, from_hour, to_hour)
+                points = normalize_reports(events)
+                outages = analyze_outages(points)
+            st.session_state["diag_result"] = (points, outages, warnings, received)
+        except Exception as exc:
+            st.error(str(exc))
+if "diag_result" in st.session_state:
+    points, outages, warnings, received = st.session_state["diag_result"]
+    st.write(f"**{received} registros recibidos**, **{len(points)} marcas de tiempo distintas**, **{len(outages)} reportes iniciales de potencia cero**.")
+    if warnings:
+        st.warning("Resultado parcial: " + " ".join(warnings))
+    elif points:
+        st.success("Se consultaron todas las páginas de los intervalos horarios seleccionados.")
+    if outages:
+        event_df = pd.DataFrame(outages)
+        st.dataframe(event_df, hide_index=True, use_container_width=True)
+        st.download_button("Descargar informe de interrupciones (CSV)",
+                           event_df.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="diagnostico_interrupciones.csv", mime="text/csv")
+    else:
+        st.info("No se observaron reportes de potencia cero en los datos recuperados.")
+    power_rows = [r for r in points if "cur_power" in r]
+    if power_rows:
+        power_df = pd.DataFrame(power_rows)
+        power_df["Fecha"] = pd.to_datetime(power_df["event_time"], unit="ms", utc=True).dt.tz_convert("America/Santiago")
+        fig = px.line(power_df, x="Fecha", y="cur_power", markers=True,
+                      labels={"cur_power": "Potencia (W)"}, title="Potencia reportada (sin interpolación)")
+        st.plotly_chart(fig, use_container_width=True)
+    with st.expander("Ver muestras eléctricas recibidas"):
+        if points:
+            table = pd.DataFrame(points)
+            table["Fecha"] = pd.to_datetime(table["event_time"], unit="ms", utc=True).dt.tz_convert("America/Santiago")
+            st.dataframe(table, hide_index=True, use_container_width=True)
+    st.caption("Ninguna clasificación identifica por sí sola una falla térmica, de red o del MPPT. La ausencia de fault en los registros no garantiza ausencia de protección interna.")
